@@ -58,6 +58,9 @@ nav:
     - wwPDB StructConn: 'extensions/struct-conn.md'
     - Tunnels: 'extensions/tunnels.md'
     - Interactions: 'extensions/interactions.md'
+  - AI Chat:
+    - Plan: 'ai-chat/plan.md'
+    - Tool Schemas: 'ai-chat/tool-schemas.md'
   - Misc:
     - Interesting PDB entries: misc/interesting-pdb-entries.md
     - Exporting component data: misc/exporting-components.md
