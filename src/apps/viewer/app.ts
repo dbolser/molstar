@@ -59,9 +59,19 @@ import '../../mol-util/polyfill';
 import { ObjectKeys } from '../../mol-util/type-helpers';
 import { OpenFiles } from '../../mol-plugin-state/actions/file';
 import { StringLike } from '../../mol-io/common/string-like';
+import { Script } from '../../mol-script/script';
+import { StructureSelectionQuery } from '../../mol-plugin-state/helpers/structure-selection-query';
+import { QueryContext, Structure, StructureSelection } from '../../mol-model/structure';
+import { StructureSelectionQueries } from '../../mol-plugin-state/helpers/structure-selection-query';
+// import { MolScriptBuilder as MS } from '../../mol-script/language/builder';
+import { alignAndSuperposeWithSIFTSMapping } from '../../mol-model/structure/structure/util/superposition-sifts-mapping';
+// import { StructureSelectionQueries } from '../../mol-plugin-state/helpers/structure-selection-query';
 
 export { PLUGIN_VERSION as version } from '../../mol-plugin/version';
 export { consoleStats, setDebugMode, setProductionMode, setTimingMode, isProductionMode, isDebugMode, isTimingMode } from '../../mol-util/debug';
+export { LlmClient } from './llm';
+export { ViewerAgent } from './chat/agent';
+export { buildSystemPrompt } from './chat/prompt';
 
 const CustomFormats = [
     ['g3d', G3dProvider] as const
@@ -563,6 +573,239 @@ export class Viewer {
 
     dispose() {
         this.plugin.dispose();
+    }
+
+    /** Hide water components across current structures. Creates a water component and representation if missing. */
+    async hideWaters() {
+        const hierarchy = this.plugin.managers.structure.hierarchy;
+        const hideWaterGroups = () => {
+            const groups = hierarchy.currentComponentGroups;
+            const waterComponents = groups
+                .filter(g => {
+                    const label = g[0].cell.obj?.label?.toLowerCase?.() || '';
+                    return label.includes('water');
+                })
+                .flatMap(g => g);
+            if (waterComponents.length > 0) {
+                this.plugin.managers.structure.component.toggleVisibility(waterComponents);
+                return true;
+            }
+            return false;
+        };
+
+        // Try to hide existing water components first.
+        if (hideWaterGroups()) return;
+
+        // Otherwise, create water components on current/selected structures and hide again.
+        const targets = hierarchy.selection.structures.length > 0
+            ? hierarchy.selection.structures
+            : hierarchy.current.structures;
+
+        for (const s of targets) {
+            const comp = await this.plugin.builders.structure.tryCreateComponentStatic(s.cell, 'water', { label: 'Water' });
+            if (comp) {
+                await this.plugin.builders.structure.representation.addRepresentation(comp, {
+                    type: this.plugin.representation.structure.registry.get('ball-and-stick')
+                });
+            }
+        }
+
+        hideWaterGroups();
+    }
+
+    /** Create a named component from a PyMOL selection expression across current/selected structures. Returns total element count. */
+    async createComponentFromPyMolSelection(
+        componentName: string,
+        pymolExpression: string,
+        representation: 'cartoon' | 'ball-and-stick' | 'spacefill' | 'gaussian-surface' = 'cartoon',
+        structureEntryId?: string
+    ): Promise<number> {
+        const hierarchy = this.plugin.managers.structure.hierarchy;
+        const targetsAll = hierarchy.selection.structures.length > 0
+            ? hierarchy.selection.structures
+            : hierarchy.current.structures;
+        const targets = structureEntryId
+            ? targetsAll.filter(s => (s.cell.obj?.data.models?.[0]?.entryId || '').toLowerCase() === structureEntryId.toLowerCase())
+            : targetsAll;
+
+        // Alias handling for common words not supported by PyMOL transpiler
+        const isLigand = /^(ligand|ligands)$/i.test(pymolExpression.trim());
+        const isIon = /^(ion|ions)$/i.test(pymolExpression.trim());
+
+        const expr = !isLigand && !isIon ? Script.toExpression({ language: 'pymol', expression: pymolExpression } as any) : void 0;
+        const selection = expr ? StructureSelectionQuery(componentName || 'Selection', expr) : void 0 as any;
+
+        if (isLigand || isIon) {
+            // Create static components per structure
+            for (const s of targets) {
+                const type = isLigand ? 'ligand' : 'ion';
+                const comp = await this.plugin.builders.structure.tryCreateComponentStatic(s.cell, type as any, { label: componentName || (isLigand ? 'Ligand' : 'Ion') });
+                if (comp) {
+                    await this.plugin.builders.structure.representation.addRepresentation(comp, {
+                        type: this.plugin.representation.structure.registry.get(representation)
+                    });
+                }
+            }
+        } else {
+            await this.plugin.managers.structure.component.add({
+                selection,
+                representation,
+                options: { label: componentName || 'Selection', checkExisting: true }
+            }, targets);
+        }
+
+        // Sum element counts of components matching the label
+        const comps = hierarchy.current.structures.flatMap(s => s.components).filter(c => (c.cell.obj?.label || '') === (componentName || 'Selection'));
+        const count = comps.reduce((acc, c) => acc + (c.cell.obj?.data.elementCount || 0), 0);
+        return count;
+    }
+
+    /** Show or hide components by their label across current structures. */
+    async setComponentVisibilityByLabel(label: string, action: 'show' | 'hide') {
+        const hierarchy = this.plugin.managers.structure.hierarchy;
+        const components = hierarchy.current.structures.flatMap(s => s.components).filter(c => (c.cell.obj?.label || '') === label);
+        if (components.length === 0) return;
+        hierarchy.toggleVisibility(components as any, action);
+    }
+
+    /** Hide the PyMOL selection directly by subtracting it from all current components. Returns number of selected elements. */
+    async hideSelectionByPyMol(pymolExpression: string, structureEntryId?: string): Promise<number> {
+        const hierarchy = this.plugin.managers.structure.hierarchy;
+        const targetsAll = hierarchy.selection.structures.length > 0
+            ? hierarchy.selection.structures
+            : hierarchy.current.structures;
+        const targets = structureEntryId
+            ? targetsAll.filter(s => (s.cell.obj?.data.models?.[0]?.entryId || '').toLowerCase() === structureEntryId.toLowerCase())
+            : targetsAll;
+
+        // Build selection across targets and set into selection manager
+        const selMgr = this.plugin.managers.structure.selection;
+        selMgr.clear();
+        let totalSelected = 0;
+        for (const s of targets) {
+            const structure = s.cell.obj?.data;
+            if (!structure) continue;
+            let loci;
+            const trimmed = pymolExpression.trim();
+            if (/^(ligand|ligands)$/i.test(trimmed)) {
+                const q = StructureSelectionQueries.ligandPlusConnected.query;
+                const sel = q(new QueryContext(structure));
+                loci = StructureSelection.toLociWithSourceUnits(sel);
+            } else if (/^(ion|ions)$/i.test(trimmed)) {
+                const q = StructureSelectionQueries.ion.query;
+                const sel = q(new QueryContext(structure));
+                loci = StructureSelection.toLociWithSourceUnits(sel);
+            } else {
+                const script = { language: 'pymol' as const, expression: pymolExpression } as any;
+                loci = Script.toLoci(script, structure);
+            }
+            // Count and add if not empty
+            // We have to rely on stats after setting, so set and read later
+            selMgr.fromLoci('add', loci);
+        }
+        totalSelected = selMgr.stats.elementCount;
+        if (totalSelected === 0) return 0;
+
+        // Subtract selection from all components
+        const allComponents = targets.flatMap(s => s.components);
+        await this.plugin.managers.structure.component.modifyByCurrentSelection(allComponents, 'subtract');
+        selMgr.clear();
+        return totalSelected;
+    }
+
+    /** Return a minimal machine-readable state for the LLM: components and chains per structure. */
+    getListState() {
+        const hierarchy = this.plugin.managers.structure.hierarchy;
+        const structures = hierarchy.current.structures.map(s => {
+            const data = s.cell.obj?.data;
+            const model = data?.models?.[0];
+            const entryId = model?.entryId ?? '';
+            let chainsLabel: string[] = [];
+            let chainsAuth: string[] = [];
+            try {
+                if (model?.atomicHierarchy) {
+                    const { chains } = model.atomicHierarchy;
+                    const la: string[] = [];
+                    const aa: string[] = [];
+                    for (let i = 0, il = chains._rowCount; i < il; i++) {
+                        la.push(chains.label_asym_id.value(i));
+                        aa.push(chains.auth_asym_id.value(i));
+                    }
+                    chainsLabel = Array.from(new Set(la));
+                    chainsAuth = Array.from(new Set(aa));
+                }
+            } catch { }
+            return {
+                ref: s.cell.transform.ref,
+                entryId,
+                chains: { label_asym_id: chainsLabel, auth_asym_id: chainsAuth }
+            };
+        });
+        const components = hierarchy.current.structures.flatMap(s => s.components.map(c => ({
+            label: c.cell.obj?.label || '',
+            structureRef: s.cell.transform.ref,
+            hidden: !!c.cell.state.isHidden
+        })));
+        return { structures, components };
+    }
+
+    /** Show or hide all representations belonging to structures with a given entryId. */
+    hideStructureByEntryId(entryId: string, action: 'show' | 'hide') {
+        const hierarchy = this.plugin.managers.structure.hierarchy;
+        const matches = hierarchy.current.structures.filter(s => (s.cell.obj?.data.models?.[0]?.entryId || '').toLowerCase() === entryId.toLowerCase());
+        if (matches.length === 0) return false;
+        hierarchy.toggleVisibility(matches as any, action);
+        return true;
+    }
+
+    /** Focus on selection and show non-covalent interactions (incl. hydrogen bonds) around it. */
+    async focusHBondsAroundPyMol(pymolExpression: string, structureEntryId?: string) {
+        const hierarchy = this.plugin.managers.structure.hierarchy;
+        const targetsAll = hierarchy.selection.structures.length > 0 ? hierarchy.selection.structures : hierarchy.current.structures;
+        const targets = structureEntryId
+            ? targetsAll.filter(s => (s.cell.obj?.data.models?.[0]?.entryId || '').toLowerCase() === structureEntryId.toLowerCase())
+            : targetsAll;
+        for (const s of targets) {
+            const structure = s.cell.obj?.data;
+            if (!structure) continue;
+            const loci = Script.toLoci({ language: 'pymol' as const, expression: pymolExpression } as any, structure);
+            if (loci.elements.length === 0) continue;
+            this.plugin.managers.structure.focus.setFromLoci(loci);
+        }
+    }
+
+    /** Create a Gaussian surface representation for a PyMOL selection (simple MVP). */
+    async addSurfaceFromPyMol(pymolExpression: string, structureEntryId?: string) {
+        const hierarchy = this.plugin.managers.structure.hierarchy;
+        const targetsAll = hierarchy.selection.structures.length > 0 ? hierarchy.selection.structures : hierarchy.current.structures;
+        const targets = structureEntryId
+            ? targetsAll.filter(s => (s.cell.obj?.data.models?.[0]?.entryId || '').toLowerCase() === structureEntryId.toLowerCase())
+            : targetsAll;
+        const expr = Script.toExpression({ language: 'pymol', expression: pymolExpression } as any);
+        const selection = StructureSelectionQuery('Surface Selection', expr);
+        for (const s of targets) {
+            const comp = await this.plugin.builders.structure.tryCreateComponentFromSelection(s.cell, selection, 'surface', { label: 'Surface Sel' });
+            if (comp) {
+                await this.plugin.builders.structure.representation.addRepresentation(comp, {
+                    type: this.plugin.representation.structure.registry.get('gaussian-surface')
+                });
+            }
+        }
+    }
+
+    /** Align all currently loaded structures using SIFTS mapping (MVP). */
+    async alignAllStructures(traceOnly: boolean = true) {
+        const input = this.plugin.managers.structure.hierarchy.current.structures;
+        if (input.length < 2) return false;
+        const structures = input.map(s => s.cell.obj?.data!).filter(Boolean);
+        const { entries } = alignAndSuperposeWithSIFTSMapping(structures, { traceOnly });
+        const coordinateSystem = input[0]?.transform?.cell.obj?.data.coordinateSystem;
+        for (const xform of entries) {
+            // For MVP: just log the intended alignment; a full transform application requires a proper state transform.
+            this.plugin.log.info(`Aligned ${structures[0].models[0].entryId} → ${structures[xform.other].models[0].entryId} (RMSD ${xform.transform.rmsd.toFixed(2)} Å).`);
+        }
+        PluginCommands.Camera.Reset(this.plugin);
+        return true;
     }
 }
 

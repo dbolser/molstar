@@ -6,6 +6,8 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 Mol* is a comprehensive macromolecular visualization library serving as the foundation for next-generation structural data delivery and analysis tools. It combines the strengths of LiteMol (PDBe) and NGL (RCSB PDB) viewers into a unified platform.
 
+**Requirements:** Node.js >= 18.0.0
+
 ## Development Commands
 
 ### Build Commands
@@ -20,10 +22,12 @@ Mol* is a comprehensive macromolecular visualization library serving as the foun
 - `npm run dev:viewer` - Watch mode for viewer app only
 - `npm run dev:apps` - Watch mode for all apps
 - `npm run dev:examples` - Watch mode for examples
+- `DEBUG=molstar npm run dev:viewer` - Watch mode with debug enabled
 
 ### Testing and Quality
 - `npm test` - Run full test suite (lint + jest)
 - `npm run jest` - Run Jest tests only
+- `npm run jest -- --testPathPattern=mol-math` - Run tests matching a pattern
 - `npm run lint` - Run ESLint
 - `npm run lint-fix` - Fix ESLint issues automatically
 
@@ -102,10 +106,9 @@ Extensions provide specialized functionality:
 - Outputs to `lib/` directory
 
 ### ESLint
-- TypeScript-aware configuration
-- No default exports allowed (`no-restricted-syntax`)
-- Strict spacing and formatting rules
-- Custom rules for molecular visualization patterns
+- No default exports allowed - use named exports only
+- `prefer-const` enforced for all non-reassigned variables
+- Strict spacing rules: `object-curly-spacing`, `array-bracket-spacing`, `no-trailing-spaces`
 
 ## Development Guidelines
 
